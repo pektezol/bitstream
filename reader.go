@@ -18,19 +18,22 @@ import (
 // Small reads use a lazy 32 KiB read-ahead window, except for bytes.Reader and
 // strings.Reader sources, which already read directly from memory.
 type Reader struct {
-	in           io.Reader
-	at           io.ReaderAt
-	order        BitOrder
-	byteOrder    ByteOrder
-	current      byte
-	offset       uint8
-	hasByte      bool
-	position     uint64
-	limit        uint64
-	origin       int64
-	random       bool
-	initErr      error
-	single       [1]byte
+	in        io.Reader
+	order     BitOrder
+	byteOrder ByteOrder
+	initErr   error
+	position  uint64
+
+	// current holds the byte containing position while hasByte is set.
+	current [1]byte
+	hasByte bool
+
+	// at is non-nil only for bounded random-access sources, which also set
+	// origin and limit.
+	at     io.ReaderAt
+	origin int64
+	limit  uint64
+
 	buffered     bool
 	window       []byte
 	windowStart  int64
@@ -76,7 +79,7 @@ func NewReaderFromBytes(data []byte, options ...Option) *Reader {
 // unsuccessfully initialized, and forward-only Readers. Calling CanFork does
 // not consume input or otherwise change Reader's state.
 func (reader *Reader) CanFork() bool {
-	return reader != nil && reader.in != nil && reader.at != nil && reader.initErr == nil && reader.random
+	return reader.readable() == nil && reader.at != nil
 }
 
 // CanPeek reports whether PeekBits is available. It has the same result as
@@ -92,7 +95,7 @@ func (reader *Reader) Fork() (*Reader, error) {
 	if err := reader.readable(); err != nil {
 		return nil, err
 	}
-	if !reader.random {
+	if reader.at == nil {
 		return nil, ErrRandomAccessUnavailable
 	}
 	reader.shareWindow()
@@ -107,7 +110,7 @@ func (reader *Reader) ForkAndSkip(bitCount uint64) (*Reader, error) {
 	if err := reader.readable(); err != nil {
 		return nil, err
 	}
-	if !reader.random {
+	if reader.at == nil {
 		return nil, ErrRandomAccessUnavailable
 	}
 	if bitCount > reader.limit-reader.position {
@@ -130,7 +133,7 @@ func (reader *Reader) PeekBits(bitCount uint8) (uint64, error) {
 	if bitCount == 0 || bitCount > 64 {
 		return 0, ErrInvalidBitCount
 	}
-	if !reader.random {
+	if reader.at == nil {
 		return 0, ErrRandomAccessUnavailable
 	}
 	reader.shareWindow()
@@ -144,6 +147,9 @@ func (reader *Reader) PeekBits(bitCount uint8) (uint64, error) {
 
 // ReadBool reads one bit and returns true for a set bit.
 func (reader *Reader) ReadBool() (bool, error) {
+	if err := reader.readable(); err != nil {
+		return false, err
+	}
 	return reader.readBit()
 }
 
@@ -169,7 +175,7 @@ func (reader *Reader) ReadBits(bitCount uint8) (uint64, error) {
 		for index := range bitCount {
 			bit, err := reader.readBit()
 			if err != nil {
-				return 0, readBitsError(err, index)
+				return 0, partialEOF(err, index > 0)
 			}
 			value <<= 1
 			if bit {
@@ -182,7 +188,7 @@ func (reader *Reader) ReadBits(bitCount uint8) (uint64, error) {
 	for index := range bitCount {
 		bit, err := reader.readBit()
 		if err != nil {
-			return 0, readBitsError(err, index)
+			return 0, partialEOF(err, index > 0)
 		}
 		if bit {
 			value |= uint64(1) << index
@@ -191,8 +197,10 @@ func (reader *Reader) ReadBits(bitCount uint8) (uint64, error) {
 	return value, nil
 }
 
-func readBitsError(err error, consumedBits uint8) error {
-	if consumedBits > 0 && err == io.EOF {
+// partialEOF converts io.EOF to io.ErrUnexpectedEOF if an operation had already
+// consumed input.
+func partialEOF(err error, consumed bool) error {
+	if consumed && err == io.EOF {
 		return io.ErrUnexpectedEOF
 	}
 	return err
@@ -217,7 +225,7 @@ func (reader *Reader) Read(data []byte) (int, error) {
 	}
 
 	if !reader.hasByte && reader.position%8 == 0 {
-		if reader.random {
+		if reader.at != nil {
 			return reader.readRandom(data)
 		}
 		count, err := reader.in.Read(data)
@@ -245,7 +253,8 @@ func (reader *Reader) Read(data []byte) (int, error) {
 // semantics.
 //
 // If the stream ends first, it returns the completed packed bytes and the read
-// error. A final partial group is omitted when it cannot be read completely.
+// error: io.EOF if no input was consumed, io.ErrUnexpectedEOF otherwise. A final
+// partial group is omitted when it cannot be read completely.
 // bitCount must produce a slice length that fits in a Go int.
 //
 // This method allocates the requested result before reading. Callers must
@@ -260,7 +269,7 @@ func (reader *Reader) ReadBitsToSlice(bitCount uint64) ([]byte, error) {
 	if bitCount%8 != 0 {
 		length++
 	}
-	if length > uint64(^uint(0)>>1) {
+	if length > math.MaxInt {
 		return nil, ErrSliceLengthOverflow
 	}
 
@@ -269,7 +278,7 @@ func (reader *Reader) ReadBitsToSlice(bitCount uint64) ([]byte, error) {
 	for index := range fullBytes {
 		value, err := reader.ReadByte()
 		if err != nil {
-			return data[:index], err
+			return data[:index], partialEOF(err, index > 0)
 		}
 		data[index] = value
 	}
@@ -277,7 +286,7 @@ func (reader *Reader) ReadBitsToSlice(bitCount uint64) ([]byte, error) {
 	if remaining := uint8(bitCount % 8); remaining != 0 {
 		value, err := reader.ReadBits(remaining)
 		if err != nil {
-			return data[:fullBytes], err
+			return data[:fullBytes], partialEOF(err, fullBytes > 0)
 		}
 		data[fullBytes] = byte(value)
 	}
@@ -295,7 +304,7 @@ func (reader *Reader) ReadBytesToSlice(byteCount uint64) ([]byte, error) {
 	if err := reader.readable(); err != nil {
 		return nil, err
 	}
-	if byteCount > uint64(^uint(0)>>1) {
+	if byteCount > math.MaxInt {
 		return nil, ErrSliceLengthOverflow
 	}
 
@@ -341,7 +350,7 @@ func (reader *Reader) ReadStringToLength(length uint64) (string, error) {
 	if err := reader.readable(); err != nil {
 		return "", err
 	}
-	if length > uint64(^uint(0)>>1) {
+	if length > math.MaxInt {
 		return "", ErrStringLengthOverflow
 	}
 
@@ -349,17 +358,11 @@ func (reader *Reader) ReadStringToLength(length uint64) (string, error) {
 	for index := range length {
 		value, err := reader.ReadByte()
 		if err != nil {
-			if index > 0 && err == io.EOF {
-				err = io.ErrUnexpectedEOF
-			}
-			return string(data), err
+			return string(data), partialEOF(err, index > 0)
 		}
 		if value == 0 {
 			if err := reader.SkipBytes(length - index - 1); err != nil {
-				if err == io.EOF {
-					err = io.ErrUnexpectedEOF
-				}
-				return string(data), err
+				return string(data), partialEOF(err, true)
 			}
 			return string(data), nil
 		}
@@ -368,47 +371,27 @@ func (reader *Reader) ReadStringToLength(length uint64) (string, error) {
 	return string(data), nil
 }
 
-// SkipBits consumes bitCount bits without returning them. If an I/O error occurs,
-// Reader remains advanced by every bit consumed before that error.
+// SkipBits consumes bitCount bits without returning them. If an error occurs,
+// Reader remains advanced by every bit consumed before that error. If the stream
+// ends first, SkipBits returns io.EOF if no bit was consumed and
+// io.ErrUnexpectedEOF otherwise.
 func (reader *Reader) SkipBits(bitCount uint64) error {
 	if err := reader.readable(); err != nil {
 		return err
 	}
-	if reader.random {
-		return reader.skipRandomBits(bitCount)
+	start := reader.position
+	var err error
+	if reader.at != nil {
+		err = reader.skipRandomBits(bitCount)
+	} else {
+		err = reader.skipStreamBits(bitCount)
 	}
-
-	if reader.hasByte && bitCount > 0 {
-		remaining := uint64(8 - reader.offset)
-		consumed := min(bitCount, remaining)
-		reader.offset += uint8(consumed)
-		reader.position += consumed
-		bitCount -= consumed
-		if reader.offset == 8 {
-			reader.clearCurrentByte()
-		}
-	}
-
-	bytesToSkip := bitCount / 8
-	if bytesToSkip > 0 {
-		if err := reader.discardBytes(bytesToSkip); err != nil {
-			return err
-		}
-		bitCount -= bytesToSkip * 8
-	}
-
-	for range bitCount {
-		if _, err := reader.readBit(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return partialEOF(err, reader.position > start)
 }
 
 // SkipBytes consumes byteCount logical bytes without returning them.
 func (reader *Reader) SkipBytes(byteCount uint64) error {
-	const maxUint64 = ^uint64(0)
-	if byteCount > maxUint64/8 {
+	if byteCount > math.MaxUint64/8 {
 		return ErrBitCountOverflow
 	}
 	return reader.SkipBits(byteCount * 8)
@@ -417,27 +400,16 @@ func (reader *Reader) SkipBytes(byteCount uint64) error {
 // Align discards the unread bits in the current byte and returns their count.
 // If Reader is already byte-aligned, it returns zero.
 func (reader *Reader) Align() uint8 {
-	if reader == nil || reader.position%8 == 0 {
+	if reader.ByteAligned() {
 		return 0
 	}
-	if reader.random {
-		if reader.position >= reader.limit {
-			reader.clearCurrentByte()
-			return 0
-		}
-		toBoundary := uint64(8 - reader.position%8)
-		skipped := min(toBoundary, reader.limit-reader.position)
-		reader.position += skipped
-		reader.clearCurrentByte()
-		return uint8(skipped)
+	skipped := 8 - reader.position%8
+	if reader.at != nil {
+		skipped = min(skipped, reader.limit-reader.position)
 	}
-	if !reader.hasByte {
-		return 0
-	}
-	skipped := 8 - reader.offset
-	reader.position += uint64(skipped)
-	reader.clearCurrentByte()
-	return skipped
+	reader.position += skipped
+	reader.hasByte = false
+	return uint8(skipped)
 }
 
 // BitPosition reports the number of stream bits consumed, including bits
@@ -456,7 +428,7 @@ func (reader *Reader) BitsRemaining() (uint64, error) {
 	if err := reader.readable(); err != nil {
 		return 0, err
 	}
-	if reader.random {
+	if reader.at != nil {
 		return reader.limit - reader.position, nil
 	}
 
@@ -480,20 +452,13 @@ func (reader *Reader) BitsRemaining() (uint64, error) {
 	if current < 0 || end < current {
 		return 0, ErrRemainingBitsUnavailable
 	}
-	return reader.bitsRemainingFromBytes(uint64(end - current))
-}
-
-func (reader *Reader) bitsRemainingFromBytes(remainingBytes uint64) (uint64, error) {
-	if remainingBytes > ^uint64(0)/8 {
+	remainingBytes := uint64(end - current)
+	if remainingBytes > math.MaxUint64/8 {
 		return 0, ErrBitCountOverflow
 	}
 	remaining := remainingBytes * 8
 	if reader.hasByte {
-		buffered := uint64(8 - reader.offset)
-		if remaining > ^uint64(0)-buffered {
-			return 0, ErrBitCountOverflow
-		}
-		remaining += buffered
+		remaining += 8 - reader.position%8
 	}
 	return remaining, nil
 }
@@ -669,44 +634,50 @@ func (reader *Reader) readable() error {
 	return reader.initErr
 }
 
+// readBit requires a readable Reader.
 func (reader *Reader) readBit() (bool, error) {
-	if err := reader.readable(); err != nil {
-		return false, err
-	}
-	if reader.random && reader.position >= reader.limit {
+	if reader.at != nil && reader.position >= reader.limit {
 		return false, io.EOF
 	}
 	if !reader.hasByte {
-		if reader.random {
-			count, err := reader.readAt(reader.single[:])
-			if count < 0 || count > len(reader.single) {
-				return false, errInvalidRead
-			}
-			if count != len(reader.single) {
-				if err == nil {
-					err = io.ErrUnexpectedEOF
-				}
-				return false, err
-			}
-		} else if _, err := io.ReadFull(reader.in, reader.single[:]); err != nil {
+		if err := reader.loadCurrentByte(); err != nil {
 			return false, err
 		}
-		reader.current = reader.single[0]
-		reader.offset = uint8(reader.position % 8)
-		reader.hasByte = true
 	}
 
-	shift := reader.offset
+	shift := reader.position % 8
 	if reader.order == MSBFirst {
-		shift = 7 - reader.offset
+		shift = 7 - shift
 	}
-	value := reader.current&(1<<shift) != 0
-	reader.offset++
+	value := reader.current[0]&(1<<shift) != 0
 	reader.position++
-	if reader.offset == 8 {
-		reader.clearCurrentByte()
+	if reader.position%8 == 0 {
+		reader.hasByte = false
 	}
 	return value, nil
+}
+
+func (reader *Reader) loadCurrentByte() error {
+	if reader.at == nil {
+		if _, err := io.ReadFull(reader.in, reader.current[:]); err != nil {
+			return err
+		}
+		reader.hasByte = true
+		return nil
+	}
+
+	count, err := reader.readAt(reader.current[:])
+	if count < 0 || count > 1 {
+		return errInvalidRead
+	}
+	if count == 0 {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	reader.hasByte = true
+	return nil
 }
 
 func (reader *Reader) readRandom(data []byte) (int, error) {
@@ -733,38 +704,40 @@ func (reader *Reader) readRandom(data []byte) (int, error) {
 }
 
 func (reader *Reader) skipRandomBits(bitCount uint64) error {
-	if bitCount == 0 {
-		return nil
-	}
-	if reader.position >= reader.limit {
-		return io.EOF
-	}
-
 	consumed := min(bitCount, reader.limit-reader.position)
 	reader.advanceRandom(consumed)
-	if consumed == bitCount {
-		return nil
-	}
-	if consumed == 0 {
+	if consumed < bitCount {
 		return io.EOF
 	}
-	return io.ErrUnexpectedEOF
+	return nil
 }
 
 func (reader *Reader) advanceRandom(bitCount uint64) {
-	if bitCount == 0 {
-		return
-	}
 	next := reader.position + bitCount
-	if reader.hasByte {
-		byteStart := reader.position - uint64(reader.offset)
-		if next > byteStart && next < byteStart+8 {
-			reader.offset = uint8(next - byteStart)
-		} else {
-			reader.clearCurrentByte()
-		}
+	if next/8 != reader.position/8 {
+		reader.hasByte = false
 	}
 	reader.position = next
+}
+
+func (reader *Reader) skipStreamBits(bitCount uint64) error {
+	if reader.hasByte {
+		consumed := min(bitCount, 8-reader.position%8)
+		reader.position += consumed
+		bitCount -= consumed
+		if reader.position%8 == 0 {
+			reader.hasByte = false
+		}
+	}
+	if err := reader.discardBytes(bitCount / 8); err != nil {
+		return err
+	}
+	for range bitCount % 8 {
+		if _, err := reader.readBit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (reader *Reader) discardBytes(byteCount uint64) error {
@@ -782,12 +755,6 @@ func (reader *Reader) discardBytes(byteCount uint64) error {
 		}
 	}
 	return nil
-}
-
-func (reader *Reader) clearCurrentByte() {
-	reader.current = 0
-	reader.offset = 0
-	reader.hasByte = false
 }
 
 func (reader *Reader) shareWindow() {
@@ -851,6 +818,8 @@ func (reader *Reader) readAt(data []byte) (int, error) {
 	return count, nil
 }
 
+// detectRandomAccess captures the origin and extent of a bounded io.ReaderAt
+// source. Other sources are left forward-only.
 func (reader *Reader) detectRandomAccess() error {
 	at, ok := reader.in.(io.ReaderAt)
 	if !ok {
@@ -894,13 +863,12 @@ func (reader *Reader) detectRandomAccess() error {
 	}
 
 	available := uint64(size - origin)
-	if available > ^uint64(0)/8 {
+	if available > math.MaxUint64/8 {
 		return ErrBitCountOverflow
 	}
 	reader.at = at
 	reader.origin = origin
 	reader.limit = available * 8
-	reader.random = true
 	switch reader.in.(type) {
 	case *bytes.Reader, *strings.Reader:
 		// These sources already serve reads directly from memory.
